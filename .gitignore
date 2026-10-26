@@ -12,3 +12,6 @@ __pycache__/
 *.unpack.dll
 *.unpack.packed.exe
 *.unpack.packed.dll
+
+# MacOS
+.DS_Store

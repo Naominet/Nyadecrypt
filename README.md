@@ -1,612 +1,330 @@
-# CrackProof PE 脱壳与加壳工具
+<div align="center">
+  <h1>Nyadecrypt</h1>
+  <p><strong>CrackProof PE32/PE32+ 脱壳与 runtime-profile 重打包工具</strong></p>
+  <p>
+    <a href="https://github.com/Naominet/Nyadecrypt">GitHub</a>
+    ·
+    <a href="#快速开始">快速开始</a>
+    ·
+    <a href="#命令行参考">命令行参考</a>
+    ·
+    <a href="#runtime-profile">Runtime profile</a>
+    ·
+    <a href="TECHNICAL.md">技术原理</a>
+    ·
+    <a href="#局限与边界">局限与边界</a>
+  </p>
+  <p>
+    <img alt="Python 3.8+" src="https://img.shields.io/badge/Python-3.8%2B-3776AB?style=flat-square&logo=python&logoColor=white">
+    <img alt="Windows PE32 / PE32+" src="https://img.shields.io/badge/Target-Windows%20PE32%20%2F%20PE32%2B-0078D4?style=flat-square">
+    <img alt="AGPL-3.0-only" src="https://img.shields.io/badge/License-AGPL--3.0--only-663399?style=flat-square">
+    <img alt="Bundled profiles" src="https://img.shields.io/badge/Profiles-4%20bundled-2EA44F?style=flat-square">
+  </p>
+</div>
+
+Nyadecrypt 用于分析 CrackProof 保护的 Windows PE 文件。它读取文件中的加密信息块，逐层还原 CrackProof 的八阶段运行链，恢复程序映像、文件数据、导入表和 PE 元数据，并将结果写出为可继续分析的 PE 文件。
+
+仓库同时提供 `Nyaencrypt.py`：在匹配的 runtime profile 支持下，将脱壳后的 PE32/PE32+ 程序重新编码为 CrackProof 数据链，用于格式研究、兼容性验证和加壳/脱壳回环测试。
+
+> [!IMPORTANT]
+> 本项目仅用于已获授权的软件分析、兼容性研究、教学和自有软件的数据恢复。请勿将其用于规避软件许可、窃取商业机密、分发他人软件或任何违法用途。CrackProof 是其权利人的商标或产品名称，本项目与 CrackProof 的权利人没有隶属或背书关系。
+
+## 项目亮点
 
-本文档说明 CrackProof PE32/PE32+ 的脱壳、重新加壳、runtime profile、格式细节和验证流程。
+- **完整八阶段链**：从 Data1 信息块到 Data2 shell，再到 SecondStage 至 EighthStage，逐层解析并验证。
+- **PE32 / PE32+ 双架构**：按 Optional Header 魔数自动识别，分别处理指针宽度、thunk、导入表和数据目录。
+- **面向分析的 PE 重建**：修复节表、入口点、导入表、IAT、重定位、TLS、CLR/COR20 和 `.NET` metadata。
+- **递归批量脱壳**：输入目录时递归扫描 `.exe` / `.dll`，单个文件失败不会中断整个批次。
+- **Profile 驱动重打包**：内置 native EXE（PE32+）、native DLL（PE32/PE32+）和 .NET DLL（PE32+）profile，也可从样本提取专用 profile。
+- **跨节布局回环**：通过文件尾 `CPXSECT` 元数据恢复目标的原始节表和头部布局，支持加壳后再脱壳的布局还原。
+- **内置校验**：`Nyaencrypt.py` 默认重新解析输出并与目标程序区比较，发现不一致时返回非零退出码。
+- **零第三方依赖**：仅使用 Python 标准库，AES 表在运行时生成，不需要外部表文件。
 
-本仓库包含：
+## 支持范围
 
-- `Nyadecrypt.py`：CrackProof PE 脱壳器；
-- `Nyaencrypt.py`：程序重新加壳为 CrackProof 格式的 profile 加壳器。
+| 目标类型 | 脱壳 | 重打包 | 默认 profile |
+| --- | :---: | :---: | --- |
+| Native EXE，PE32+ | 支持 | 支持 | `stub_profile.bin` |
+| Native EXE，PE32 | 支持 | 需显式提供 PE32 EXE profile | 无内置 |
+| Native DLL，PE32+ | 支持 | 支持 | `stub_profile_native_dll.bin` |
+| Native DLL，PE32 | 支持 | 支持 | `stub_profile_native_dll_pe32.bin` |
+| .NET DLL（PE32+，存在 CLR 目录） | 支持 | 支持，节布局须匹配 | `stub_profile_dotnet_dll.bin` |
+| .NET EXE（PE32+，存在 CLR 目录） | 支持 | 需显式提供 managed EXE profile | 无内置 |
 
-> 本工具用于已获授权的软件分析、兼容性研究和数据恢复。请确保使用行为符合适用法律及授权范围。
+> [!NOTE]
+> 上表描述的是当前实现的覆盖范围，不代表对所有 CrackProof 版本和所有壳布局的保证。内置 .NET DLL profile 为 PE32+；PE32 托管 DLL 需要另行提取兼容 profile。新的壳版本、特殊节布局或未分析的 stage 变体可能需要提取新 profile，或补充解析与候选验证逻辑。
 
----
+## 系统要求
 
-## 目录
+| 项目 | 要求 |
+| --- | --- |
+| Python | 3.8 或更高版本 |
+| 操作系统 | Windows、macOS 或 Linux（工具本身跨平台，目标是 Windows PE） |
+| 第三方包 | 无 |
+| 内存 | 建议至少能容纳“输入文件 + 还原映像 + 临时缓冲”的峰值；大样本会显著增加占用 |
 
-### 脱壳工具
+`Nyaencrypt.py` 会从同目录加载 `Nyadecrypt.py` 作为解析模块，并使用同目录下的 profile 文件；部署或复制工具时请保持这些文件在一起。
 
-1. 基本命令
-2. 批量处理文件夹
-3. AES 表处理
-4. 脱壳流程
-5. PE32 与 PE32+ 兼容策略
-6. 文件数据还原
-7. PE 后处理
-8. 已修复问题
-9. 脱壳限制
+## 快速开始
 
-### 加壳工具
+克隆仓库并确认 Python 版本：
 
-10. 加壳
-11. 加壳基本命令
-12. 输入布局和输出文件
-13. 加壳命令行选项
-14. Runtime profile 选择
-15. 从样本提取 profile
-16. 加壳流程
-17. .NET DLL 处理
-18. 常见错误
-19. 加壳限制
-20. 回环验证
+```bash
+git clone https://github.com/Naominet/Nyadecrypt.git
+cd Nyadecrypt
+python3 --version
+```
 
----
+### 1. 脱壳单个文件
 
-## 1 基本命令
+```bash
+python3 Nyadecrypt.py protected.exe
+```
 
-~~~bash
-python Nyadecrypt.py <protected_pe>
-~~~
+输出文件名会在扩展名前插入 `.unpack`：
 
-输出文件名会在扩展名前插入 .unpack：
+```text
+program.exe  ->  program.unpack.exe
+module.dll   ->  module.unpack.dll
+```
 
-~~~text
-program.exe  -> program.unpack.exe
-module.dll   -> module.unpack.dll
-~~~
+### 2. 批量脱壳目录
 
-## 2 批量处理文件夹
+```bash
+python3 Nyadecrypt.py samples/
+```
 
-输入路径也可以是文件夹：
+目录模式会递归扫描当前目录及子目录中的 `.exe` 和 `.dll`。未检测到 CrackProof 信息的 PE 会被跳过；单个文件失败不会中断后续文件。结束后会输出成功、跳过和失败数量。
 
-~~~bash
-python Nyadecrypt.py <folder>
-~~~
+### 3. 重新加壳
 
-文件夹模式会递归扫描当前文件夹及所有子文件夹，仅检查 `.exe` 和 `.dll` 文件。未检测到 CrackProof 壳的 PE 文件会自动跳过，单个文件失败不会中断后续处理。完成后会显示成功、跳过和失败数量。
+```bash
+python3 Nyaencrypt.py program.unpack.exe --lz
+```
 
-程序通过 PE 可选头魔数自动识别 PE32 和 PE32+。
+默认输出为 `program.unpack.packed.exe`。`--lz` 会对可缩小的数据块启用真实 LZ 压缩；不加时仍会执行 LFSR 变换和 AES 加密，只是文件块按未压缩形式保存。
 
----
+### 4. 完整回环示例
 
-## 3 AES 表处理
+```bash
+# CrackProof 样本 -> 可分析的平坦 PE
+python3 Nyadecrypt.py sample.exe
 
-程序使用以下 AES-256 解密查找表：
+# 重新编码为 CrackProof 数据链，并在写出后自动回环校验
+python3 Nyaencrypt.py sample.unpack.exe --lz -o sample.repacked.exe
+```
 
-- 四张逆向 MixColumns T-table；
-- 一张按 32 位字复制的逆 S-box 表；
-- 每张表 256 个 uint32；
+## 命令行参考
 
-这些表属于标准 AES 常量，不是目标文件专属数据。gen_aes_tables() 由程序计算生成。
+### Nyadecrypt.py
 
----
+```text
+python Nyadecrypt.py <input_file_or_folder> [aes_tables_dir]
+```
 
-## 4 脱壳流程
+| 参数 | 必需 | 说明 |
+| --- | :---: | --- |
+| `input_file_or_folder` | 是 | 待处理的 PE 文件，或包含 PE 文件的目录 |
+| `aes_tables_dir` | 否 | 兼容旧版的外部 AES 表目录；默认直接在代码中生成标准 AES 表，通常无需指定 |
 
-整体流程如下：
+行为说明：
 
-~~~text
-文件尾部加密信息
-    -> Stage 1：解密 info 数组
-    -> Stage 2：构造并解密 shell 内存映像
-    -> Stage 3：定位并处理 SecondStage
-    -> Stage 4：定位并处理 ThirdStage
-    -> Stage 5：处理 ForthStage
-    -> Stage 6：处理 FifthStage
-    -> Stage 7：处理 SevenStage
-    -> Stage 8：处理 EighthStage
-    -> 提取文件数据表、密钥和校验信息
-    -> 分块 AES/LFSR/LZ 还原
-    -> 修复 PE 头、节表、目录、导入表和入口点
-    -> 写出可分析的平坦 PE 映像
-~~~
+- 仅处理 `.exe` 和 `.dll` 扩展名；其他扩展名直接跳过。
+- 通过 PE Optional Header 魔数识别 PE32（`0x10B`）和 PE32+（`0x20B`）。
+- 文件模式成功返回 `0`，处理失败返回 `1`，参数或路径错误返回 `2`。
+- 目录模式只统计失败文件；没有失败时返回 `0`。
 
-### 4.1 Stage 1：尾部信息
+### Nyaencrypt.py
 
-程序从文件尾部读取并解密 8 个 32 位字段。主要内容包括：
-
-- 解密种子；
-- 格式标记；
-- shell 偏移和大小；
-- 数据基址；
-- shell 基址；
-- 尾部数据大小。
-
-这些字段决定后续内存映像大小和各阶段入口。
-
-### 4.2 Stage 2：shell 解密
-
-程序根据 PE 可选头中的 SizeOfImage 创建缓冲区，将原始数据复制到对应位置，然后对 shell 区域执行第二层解密。
-
-该阶段完成后，缓冲区更接近运行时的 RVA 布局，而不是原始紧凑文件布局。
-
-### 4.3 Stage 3：SecondStage
-
-SecondStage 包含后续阶段所需的：
-
-- 阶段地址和长度；
-- 校验值；
-- 解密密钥；
-- 压缩参数；
-- 壳内部成对结构。
-
-PE32+ 路径优先通过稳定特征动态定位内部字段；PE32 路径保留已验证的固定布局，并在关键位置使用候选检测避免单一偏移失效。
-
-### 4.4 Stage 4：ThirdStage
-
-ThirdStage 中包含 key slots、信息表和下一阶段入口。程序通过结构特征寻找 infoTable，再反推出密钥区域，而不只依赖一个固定偏移。
-
-信息表中的记录可能包含：
-
-- 解密操作；
-- 数据复制操作；
-- 下一阶段结构；
-- 结束标记。
-
-### 4.5 Stage 5 至 Stage 7
-
-ForthStage、FifthStage 和 SevenStage 逐层执行：
-
-1. 阶段头解密；
-2. 校验和确认；
-3. 数据解密；
-4. 可选自定义流变换；
-5. LZ 解压；
-6. 提取下一阶段地址、大小和密钥。
-
-SevenStage 的候选密钥与偏移使用结构评分筛选，不再要求密钥区域必须满足过窄的字符特征。
-
-### 4.6 Stage 8：文件数据描述
-
-EighthStage 提供最终文件数据还原所需的信息，包括：
-
-- 压缩块描述；
-- 文件级校验数据；
-- 文件级 LFSR 参数；
-- AES 密钥调度；
-- 导入信息；
-- 需要清零的区域；
-- PE 元数据。
-
-内部偏移会因位数和壳布局变化，因此程序结合候选偏移、范围检查、结构有效性和内容进行选择。
-
----
-
-## 5 PE32 与 PE32+ 兼容策略
-
-程序通过 PE 可选头魔数自动识别位数：
-
-| 魔数 | 类型 |
-|---|---|
-| 0x10B | PE32 |
-| 0x20B | PE32+ |
-
-主要差异：
-
-| 项目 | PE32 | PE32+ |
-|---|---|---|
-| 指针宽度 | 32 位 | 64 位 |
-| Optional Header | PE32 布局 | PE32+ 布局 |
-| Thunk 宽度 | 4 字节 | 8 字节 |
-| Ordinal 标志 | 32 位高位 | 64 位高位 |
-| TLS 目录 | IMAGE_TLS_DIRECTORY32 | IMAGE_TLS_DIRECTORY64 |
-| 入口点识别 | 指令特征和代码评分 | 指令特征、布局和代码评分 |
-| 壳内部定位 | 固定布局加候选验证 | 动态特征和双布局尝试 |
-| 文件级密钥槽 | 使用 PE32 对应槽位 | 使用 PE32+ 对应槽位 |
-
-所有候选地址都应满足：
-
-- 位于映像范围内；
-- 长度不会越界；
-- 表项数量合理；
-- 指向的数据结构符合预期；
-- 解密或解压后的内容评分高于其他候选。
-
----
-
-## 6 文件数据还原
-
-最终数据不是简单复制，而是按描述表逐块处理。典型管线为：
-
-~~~text
-读取压缩块
-    -> AES-256 解密
-    -> 阶段流变换或 LFSR
-    -> 可选自定义解密器
-    -> LZ 解压
-    -> 写入目标 RVA
-~~~
-
-### 6.1 AES 解密
-
-AES 使用壳中保存的解密密钥调度。普通轮使用四张 T-table，最后一轮使用逆 S-box 表。
-
-### 6.2 LFSR 与自定义变换
-
-不同布局可能使用不同的 LFSR key 槽和偏移。程序会对候选执行边界、结构和输出内容检查，避免只依赖固定地址。
-
-### 6.3 LZ 解压
-
-解压器支持壳使用的字面量和回溯引用格式。每个块都会验证：
-
-- 源区间有效；
-- 目标区间有效；
-- 回溯距离合法；
-- 输出长度不会超过描述值。
-
-### 6.4 清零区域
-
-壳记录的临时数据、填充区域和运行时工作区会在最终输出前清零，避免将壳状态误认为原程序内容。
-
----
-
-## 7 PE 后处理
-
-文件数据还原后，还需要将运行时平坦映像整理为可被分析工具或系统加载器理解的 PE。
-
-### 7.1 入口点
-
-入口点优先从已恢复元数据取得；元数据不可靠时，使用代码模式和范围评分选择候选。
-
-候选必须位于可执行节范围内，并具有合理的函数开头或跳转结构。
-
-### 7.2 节表
-
-最终输出采用接近 RVA 的平坦布局。程序会：
-
-- 恢复节数量和节表；
-- 重新计算或修正 SizeOfHeaders；
-- 使 PointerToRawData 与平坦布局一致；
-- 根据映像边界限制 SizeOfRawData；
-- 清除多余的旧壳节表项；
-- 将文件长度调整到 SizeOfImage。
-
-### 7.3 导入表
-
-导入恢复支持两条路径：
-
-1. 原始 Import Directory 仍有效时，原位解密和修复；
-2. Import Directory 无效时，根据 IAT、字符串和 thunk 结构重建 IDT。
-
-导入恢复会同时处理：
-
-- DLL 描述符；
-- OriginalFirstThunk；
-- FirstThunk；
-- 名称导入；
-- ordinal 导入；
-- Import Directory；
-- IAT Directory。
-
-### 7.4 数据目录
-
-程序对常见数据目录执行防御性校验：
-
-- Import；
-- IAT；
-- Base Relocation；
-- Resource；
-- TLS；
-- CLR/COR20。
-
-无效目录不会原样保留，以免系统加载器在执行入口点之前崩溃。
-
-### 7.5 .NET 元数据
-
-对于托管 PE，程序会验证并恢复：
-
-- COR20 Header；
-- CLR metadata RVA 和大小；
-- metadata 签名；
-- 托管入口信息；
-- 相关数据目录。
-
-如果目录存在但结构为空或明显伪造，会清除无效目录；如果有效 metadata 可以从恢复数据中定位，则重建正确引用。
-
----
-
-## 8 已修复问题
-
-### 8.1 阶段定位和候选选择
-
-| 问题 | 原因 | 当前处理 |
-|---|---|---|
-| SecondStage 内部偏移在不同布局中变化 | 只使用固定偏移 | PE32+ 使用特征锚点和结构验证；PE32 使用固定布局加候选校验 |
-| ThirdStage 信息表无法定位 | 假设信息表位于固定地址 | 扫描合法记录组合并反推密钥区域 |
-| EighthStage key 偏移变化 | 只尝试单一候选 | 扩展候选集合，并按范围和解密结果评分 |
-| SevenStage key 被错误过滤 | 使用过窄的 ASCII 特征 | 移除字符集硬过滤，改用结构和输出有效性 |
-| 指针候选被错误排除 | 对合法高地址设置了过低上限 | 统一使用映像范围和目标结构验证 |
-| 布局识别误判 | 通过单字段提前决定 Layout A/B | 对两个布局分别解析和评分，选择完整有效结果 |
-
-### 8.2 AES、LFSR 和文件块处理
-
-| 问题 | 原因 | 当前处理 |
-|---|---|---|
-| PE32 文件级 LFSR 定位失败 | 偏移列表和选择条件不足 | 增加候选并验证解密后的块结构 |
-| PE32+ 文件级 LFSR 选错 | 多个候选都满足浅层条件 | 对完整输出、边界和后续结构联合评分 |
-| 文件校验循环越界 | 结束条件没有限制表范围 | 增加显式长度、计数和地址检查 |
-| 解压回溯越界 | 损坏记录可能产生非法距离 | 验证源、目标、距离和最大输出长度 |
-
-### 8.3 decrypt_data8 判定
-
-| 问题 | 原因 | 当前处理 |
-|---|---|---|
-| 不同文件使用不同页密钥公式 | 固定使用一种公式 | 同时评估多个标准候选和“不变换”候选 |
-| PE32 自动检测效果不稳定 | 仅比较整个页面的简单字节统计 | 结合实际变换位置、代码特征和结构评分 |
-| 已是明文的页面被二次变换 | 只要候选略优就应用 | 要求最佳候选相对基线具有明显优势 |
-| 真正需要变换的页面被跳过 | 使用固定差值阈值 | 统计算法实际修改位置的命中率，而不是无关字节 |
-| 选择错误后入口代码损坏 | 决策与入口点验证分离 | 将入口代码合理性纳入候选判断和后处理检查 |
-
-### 8.4 导入表和元数据
-
-| 问题 | 原因 | 当前处理 |
-|---|---|---|
-| 导入表被重复重建 | 原位恢复后仍进入 fallback | 两条路径互斥，成功后停止二次处理 |
-| Import RVA 指向错误区域 | 仅信任单一 metadata 字段 | 结合节范围、描述符和 thunk 有效性选择 |
-| IAT Directory 与真实 IAT 不一致 | 只更新 Import Directory | 同步重建或修正 IAT Directory |
-| 名称导入和 ordinal 导入混淆 | 未按位数处理 ordinal 标志 | 分别使用 PE32/PE32+ thunk 宽度和标志 |
-| DLL 与 EXE 目录处理不一致 | 使用统一但错误的默认值 | 保留文件类型，并按实际目录有效性修复 |
-| 元数据布局变化导致错读 | 假设 metadata 只有一种排列 | 尝试已知布局并使用结构完整性评分 |
-| Subsystem 被壳数据覆盖 | 直接继承不可靠字段 | 恢复目标 PE 的原始 Subsystem |
-
-### 8.5 PE 头和加载器兼容性
-
-| 问题 | 原因 | 当前处理 |
-|---|---|---|
-| 输出节的 raw offset 与平坦映像不一致 | 沿用紧凑文件布局字段 | 将 raw offset/size 修正为与 RVA 平坦布局一致 |
-| 节表残留保护层条目 | 只覆盖目标节而未清理剩余项 | 清零多余节表项并修正节数量 |
-| Base Relocation 目录指向伪数据 | 无条件保留不可靠 metadata | 验证重定位块；无效时清除目录 |
-| 强制 ASLR 与无效重定位组合 | DllCharacteristics 与目录不一致 | 根据恢复结果清理不兼容标志 |
-| TLS 目录指向全零结构 | 加载器在入口点前解引用空地址 | 校验 TLS 字段；全零或越界结构会清除目录 |
-| COR20 目录指向空或伪 Header | 加载器错误识别为托管映像 | 校验 Header 和 metadata；无效时清除，能恢复时重建 |
-| 托管 metadata 丢失 | 只恢复 COR20 外层目录 | 同步恢复 metadata RVA、大小和签名 |
-| 入口点落入保护层或非代码区 | 直接使用不可靠字段 | 结合可执行节范围、指令模式和 metadata 选择 |
-| 文件长度与 SizeOfImage 不一致 | 解密后未统一裁剪或扩展 | 写出前按映像大小补零或截断 |
-
----
-
-## 9 脱壳限制
-- 输出采用便于分析的平坦 RVA 布局，不保证与原始未保护文件的紧凑磁盘布局逐字节一致。
-- 导入表重建可能改变导入节的排列，但不应改变实际导入语义。
-- 无效 TLS、Reloc 或 CLR 目录可能被安全清零；这属于加载器兼容性修复，而不是原样保留。
-- 对新布局增加支持时，应优先增加结构验证和候选评分，不应继续堆叠未经验证的文件专属绝对偏移。
-
----
-
-## 10 加壳
-
-`Nyaencrypt.py` 将脱壳得到的 PE32/PE32+ 程序重新编码为 CrackProof 数据链，包括：
-
-- `KONN` 格式标记；
-- Data1 和 Data2；
-- 阶段数据与 `compressedInfo`；
-- AES-256、LFSR 和可选 LZ 压缩；
-- 文件校验、导入信息和 PE 元数据。
-
-输出是 [Nyadecrypt.py](Nyadecrypt.py) 可以解析的 CrackProof 格式。
-
-本工具目前是 **profile 驱动的 CrackProof 重打包器**。profile 提供壳运行时、阶段布局和可复用 stub，目标程序由工具重新编码。它还不是可以脱离原始壳样本、为任意 PE 自动生成完整 native stub 的 donorless 编译器。
-
----
-
-## 11 加壳基本命令
-
-~~~bash
-python Nyaencrypt.py <unpacked_pe>
-python Nyaencrypt.py <unpacked_pe> --lz
-python Nyaencrypt.py <unpacked_pe> -o <packed_pe>
-~~~
-
-默认输出文件名会在扩展名前插入 `.packed`：
-
-~~~text
-program.unpack.exe  -> program.unpack.packed.exe
-module.unpack.dll   -> module.unpack.packed.dll
-~~~
-
-建议保留 `--lz`。不加 `--lz` 时仍会执行 LFSR 和 AES 编码，只是文件块按未压缩形式保存；加 `--lz` 后，能在压缩后变小的块会使用真实 LZ 编码。
-
----
-
-## 12 输入布局和输出文件
-
-工具接受两种输入：
-
-| 布局 | 含义 |
-|---|---|
-| `file` | 普通磁盘 PE，节数据位于实际文件偏移 |
-| `flat` | 平坦 RVA 映像，文件偏移与 RVA 对齐 |
-| `auto` | 自动检测，默认值 |
-
-~~~bash
-python Nyaencrypt.py target.exe --input-layout auto
-python Nyaencrypt.py target.exe --input-layout file
-python Nyaencrypt.py target.exe --input-layout flat
-~~~
-
-通常应使用 `auto`。`Nyadecrypt.py` 生成的 `.unpack.exe` 和 `.unpack.dll` 通常为平坦 RVA 布局，`auto` 会识别并转换。仅当自动识别不适用时，才手工指定布局。
-
-输出文件保持输入文件的 PE32/PE32+ 类型、DLL/EXE 标志和节布局。对于 native 跨布局重打包，工具会在文件尾部写入供 `Nyadecrypt.py` 恢复目标 PE 头使用的 `CPXSECT` 元数据；Windows 加载器会忽略该 overlay。
-
----
-
-## 13 加壳命令行选项
-
-~~~text
+```text
 python Nyaencrypt.py [-h] [-o OUTPUT] [--lz] [--no-overlap] [--no-verify]
                      [--no-imports] [--aes-dir AES_DIR]
                      [--input-layout {auto,flat,file}]
                      target [profile]
-~~~
+```
 
-| 选项 | 作用 |
-|---|---|
+| 参数 | 说明 |
+| --- | --- |
 | `target` | 待加壳的 PE32/PE32+ 文件 |
-| `profile` | 可选，显式指定 runtime profile；省略时自动选择 |
+| `profile` | 可选，显式指定 runtime profile；省略时按目标类型自动选择 |
 | `-o`, `--output` | 指定输出路径 |
-| `--lz` | 对可缩小的数据块启用真实 LZ 压缩 |
-| `--input-layout` | 输入布局：`auto`、`flat` 或 `file` |
-| `--no-overlap` | 只调试用；将程序限制在 info3，可能丢弃尾部 |
-| `--no-verify` | 跳过加壳后的内部回环验证，不建议使用 |
-| `--no-imports` | 跳过目标导入名称的 Data7 混淆，仅用于调试 |
-| `--aes-dir` | 指定旧式 AES 表目录；默认直接在代码中生成标准表 |
+| `--lz` | 对可缩小的块启用真实 LZ 压缩，建议保留 |
+| `--input-layout` | 输入布局：`auto`（默认）、`flat`（文件偏移等于 RVA）或 `file`（普通磁盘 PE） |
+| `--aes-dir` | 兼容旧版的外部 AES 表目录；默认在代码中生成 |
+| `--no-overlap` | 仅调试：将程序限制在 `info3` 之前，可能丢弃尾部 |
+| `--no-verify` | 仅调试：跳过写出后的内部回环验证 |
+| `--no-imports` | 仅调试：跳过目标导入名称的 Data7 混淆 |
 
-正常使用不要添加 `--no-overlap`、`--no-verify` 或 `--no-imports`。这些选项用于定位格式问题，可能生成不完整的调试产物。
+> [!WARNING]
+> `--no-overlap`、`--no-verify` 和 `--no-imports` 会生成不完整或未经验证的产物，只应在定位格式问题时使用。正常发布和回环测试不要添加这些参数。
 
----
+退出码：
 
-## 14 Runtime profile 选择
+| 退出码 | 含义 |
+| ---: | --- |
+| `0` | 命令成功，默认验证通过 |
+| `1` | 内部回环验证失败，输出不可信 |
+| `2` | 输入、profile、格式或运行环境校验失败 |
+| `130` | 用户中断 |
 
-省略第二个位置参数时，工具按 PE 类型自动选择 profile：
+## Runtime profile
 
-| 目标类型 | 自动选择 | 当前状态 |
-|---|---|---|
-| .NET DLL，存在 CLR 目录 | `stub_profile_dotnet_dll.bin` | 已提供，要求节布局兼容 |
-| Native EXE，无 CLR 目录 | `stub_profile.bin` | 已提供 |
-| Native DLL，PE32+ | `stub_profile_native_dll.bin` | 已提供，自动选择 |
-| Native DLL，PE32 | `stub_profile_native_dll_pe32.bin` | 已提供，自动选择 |
-| Managed EXE，存在 CLR 目录 | 无默认 profile | 默认拒绝，避免误用 native EXE profile |
+`Nyaencrypt.py` 不是“任意 PE 一键生成完整 stub”的编译器。它复用某个 CrackProof 样本的运行时布局、stage 数据、AES 调度和 LZ 符号表，因此必须有与目标匹配的 profile。
 
-也可以显式指定 profile：
+### 自动选择
 
-~~~bash
-python Nyaencrypt.py target.dll sample.profile.bin --lz -o target.packed.dll
-~~~
+| 目标类型 | 自动选择 | 状态 |
+| --- | --- | --- |
+| Native DLL，PE32+ | `stub_profile_native_dll.bin` | 内置 |
+| Native DLL，PE32 | `stub_profile_native_dll_pe32.bin` | 内置 |
+| .NET DLL（PE32+，存在 CLR 目录） | `stub_profile_dotnet_dll.bin` | 内置，要求节布局兼容 |
+| Native EXE，无 CLR 目录 | `stub_profile.bin` | 内置，当前为 PE32+ |
+| .NET EXE（PE32+，存在 CLR 目录） | 无默认 | 显式拒绝，需手动提供 managed EXE profile |
 
-profile 必须与目标文件的架构、DLL/EXE 类型、CrackProof 版本和关键布局匹配。Native DLL 会按 PE32/PE32+ 自动选择内置 profile；Native EXE 和 Native DLL 支持跨节布局重打包。对 .NET DLL，工具仍要求与所选 profile 的节布局兼容，并执行 COR20/BSJB fail-closed 校验；错误 profile 或不兼容布局会被拒绝，不会静默生成一个看似 native/C++ 的损坏 DLL。
+> [!IMPORTANT]
+> 自动选择只按“EXE/DLL”和“是否存在 CLR 目录”分类，不会替代 profile 的架构匹配。内置 `stub_profile.bin` 是 PE32+ 原生 EXE profile；处理 PE32 原生 EXE 时必须显式传入同架构、同壳版本的 profile。
 
----
+### 显式指定 profile
 
-## 15 从样本提取 profile
+```bash
+python3 Nyaencrypt.py target.dll custom.profile.bin --lz -o target.packed.dll
+```
 
-如果自动 profile 不适用于某个壳变体，可以从一个可解析的带壳样本提取 profile：
+profile 必须与目标的以下属性匹配：
 
-~~~bash
-python Nyaencrypt.py extract <packed_sample> <profile.bin>
-~~~
+- PE32 / PE32+ 架构；
+- EXE / DLL 类型；
+- CrackProof 壳版本与 stage 布局；
+- 节布局：.NET DLL 必须与 profile 完全兼容；native 目标支持跨节布局，但 profile 必须来自可解析的同壳版本；
+- CLR 目录和 COR20/metadata 的加载器可见布局（托管目标）。
 
-示例：
+### 从样本提取 profile
 
-~~~bash
-python Nyaencrypt.py extract ；leakproof.dll leakproof.profile.bin
-python Nyaencrypt.py leakproof.unpack.dll leakproof.profile.bin --lz -o leakproof.repacked.dll
-~~~
+```bash
+python3 Nyaencrypt.py extract protected_sample.dll custom.profile.bin
+```
 
-提取 profile 不等于实现对任意输入完全免依赖加壳。profile 仍来自具体 CrackProof 样本，并复用了该样本的运行时布局和 stub 数据。优先选择与目标程序具有相同架构、类型、节布局和壳版本的样本。
+提取后可以用于同布局目标：
 
-profile 为可信二进制数据，加载时使用 Python pickle。
+```bash
+python3 Nyaencrypt.py target.dll custom.profile.bin --lz -o target.packed.dll
+```
 
-~~~bash
-python Nyaencrypt.py extract --help
-~~~
+> [!CAUTION]
+> profile 文件是经过 zlib 压缩的 Python `pickle` 数据，加载时可能执行任意代码。只加载自己生成或来自可信来源的 profile，不要打开未知的 `.bin` profile。
 
----
+## 输入布局
 
-## 16 加壳流程
+`Nyaencrypt.py` 接受两种目标布局：
 
-工具执行的主要步骤如下：
+| 布局 | 含义 |
+| --- | --- |
+| `file` | 普通磁盘 PE，节数据位于实际文件偏移 |
+| `flat` | 平坦 RVA 映像，文件偏移与 RVA 对齐 |
+| `auto` | 自动检测，默认值 |
 
-~~~text
-读取并验证目标 PE
-    -> 选择 runtime profile
-    -> 将目标转换为 file-offset == RVA 的映像
-    -> 构造目标程序区和 compressedInfo
-    -> 可选 LZ 压缩
-    -> 逆向 LFSR 流变换
-    -> AES-256-CBC 加密文件块
-    -> Data7 混淆导入名称
-    -> 生成 Data1 的 KONN/info 数据
-    -> 生成 Data2 shell 和阶段数据链
-    -> 重建 packed PE 头、节表和加载器可见数据
-    -> 内部解析验证并写出文件
-~~~
+`Nyadecrypt.py` 的 PE32+ 输出通常是平坦 RVA 映像；PE32 输出会进一步整理为更接近常规磁盘布局的形式。一般情况下保持 `auto` 即可；仅当自动识别不适用时才手工指定。
 
-### 16.1 Data1 和 Data2
+## 验证与排错
 
-Data1 保存解密种子、格式标记、shell/数据范围和阶段入口所需字段，其中包含 `KONN` 标记。Data2 保存后续阶段使用的 shell 数据和元数据。
+### 正常输出
 
-### 16.2 文件块编码
+脱壳器会打印 PE 类型、`info[]`、各 stage 的地址与大小、文件块数量、导入恢复结果和最终输出路径。加壳器在写出文件后会默认重新解析输出，并打印：
 
-每个文件块按相反顺序恢复为壳要求的磁盘形式：
+```text
+VERIFY OK: embedded program reconstructs to the target (import-dir diffs only)
+```
 
-~~~text
-明文程序块
-    -> 可选 LZ 压缩
-    -> 逆向 LFSR 变换
-    -> AES-256-CBC 加密
-    -> 写入 compressedInfo 指向的数据区
-~~~
+如果看到 `VERIFY FAIL`，说明输出中的程序区与目标不一致，不应继续使用该产物。
 
-file-decrypt 使用的正向变换、AES 密钥调度和压缩符号表从 profile 的已解析壳上下文中取得，工具不会把这些内容替换为自定义容器。
-
-### 16.3 Native overlap
-
-CrackProof 的 native 重打包使用 overlap 设计，使完整目标映像仍可通过 `compressedInfo` 重建，同时在入口点前由壳恢复执行环境。`--no-overlap` 会把可打包范围截到 info3，目标超出部分会被丢弃，因此只应在分析调试时使用。
-
-### 16.4 PE32 和 PE32+
-
-工具支持：
-
-| 魔数 | 类型 |
-|---|---|
-| `0x10B` | PE32 |
-| `0x20B` | PE32+ |
-
-可选头、thunk、导入目录、重定位和镜像尺寸均按位数解析。不支持的 optional-header 魔数会被拒绝。
-
----
-
-### 16.5 跨布局与精确回环
-
-跨布局重打包时，`Nyaencrypt.py` 会在文件尾部写入 `CPXSECT` 元数据；Windows 加载器会忽略该 overlay，`Nyadecrypt.py` 则用它恢复目标的最终 PE 布局。该元数据包含：
-
-- 目标 `NumberOfSections`、`SizeOfImage`、`SizeOfHeaders` 和原始节表；
-- 目标原始 PE 头（包括 DOS stub、`e_lfanew` 和 section raw pointer）；
-- 标志位：目标 `.text` 已是明文，以及目标导入名已执行 Data7 加密。
-
-脱壳时，工具按目标 PE 类型选择 PE32 的 4 字节 thunk 或 PE32+ 的 8 字节 thunk，以目标 Import Directory 为准反向还原 DLL 名称和函数名，不依赖 packed stub 自身的导入元数据。随后按目标原始头恢复 compact 或 flat 布局。因此，同一目标经过“加壳 -> 脱壳”后可以恢复为逐字节一致的 PE，包括导入区和原始节布局。
-
-`CPXSECT` 只解决 profile 重打包时的目标布局和可逆编码问题；本工具仍然需要匹配的 runtime profile，并不是脱离壳样本的 donorless stub 生成器。
-
----
-
-## 17 .NET DLL 处理
-
-托管 DLL 不能只把 CLR 数据放进压缩层。Windows 和 .NET 反射工具需要在壳运行前从加载器可见的原始节中读取 COR20 和 metadata，因此工具会：
-
-1. 根据 CLR 目录和 DLL 标志自动选择托管 DLL profile；
-2. 保留 profile 要求的加载器可见 raw section 范围；
-3. 将目标的 COR20 Header 写入映射后的原始节；
-4. 将 BSJB metadata 写入其 RVA 对应的原始数据；
-5. 校验 DLL/EXE 标志、CLR 目录、COR20、metadata 签名和大小；
-6. 拒绝不兼容的节布局，而不是输出损坏的伪 native DLL。
-
----
-
-## 18 常见错误
+### 常见错误
 
 | 错误信息 | 含义 | 处理方式 |
-|---|---|---|
+| --- | --- | --- |
 | `target is not a PE file` | 输入缺少 MZ/PE 签名 | 确认输入是有效 PE |
-| `unsupported optional-header magic` | 不是 PE32/PE32+，或头已损坏 | 修复或重新脱壳 |
-| `managed EXE needs ... profile` | 没有托管 EXE 的默认 runtime profile | 提取兼容 profile 并显式传入 |
-| `profile not found for native DLL` | 缺少对应架构的 native DLL profile | 恢复 `stub_profile_native_dll*.bin`，或提取兼容 profile 后显式传入 |
+| `unsupported optional-header magic` | 不是 PE32/PE32+，或头已损坏 | 修复或重新获取样本 |
+| `managed EXE needs ... profile` | 没有托管 EXE 的默认 profile | 提取兼容 profile 并显式传入 |
+| `profile not found for native DLL` | 缺少对应架构的 native DLL profile | 恢复内置 profile，或提取兼容 profile |
 | `managed PE layout is incompatible` | 目标节布局与托管 DLL profile 不匹配 | 使用同布局样本重新提取 profile |
-| `managed target became native` | 输出丢失加载器可见 CLR 信息 | 使用正确的托管 DLL profile，不要强制 native profile |
-| `packed CLR metadata ...` | COR20/BSJB 不匹配或不可见 | 检查 profile、目标 metadata 和节布局 |
+| `managed target became native` | 输出丢失加载器可见的 CLR 信息 | 使用正确的托管 DLL profile，不要强制 native profile |
 | `target image ... exceeds ... info3` | 使用 `--no-overlap` 时目标超出可打包范围 | 去掉 `--no-overlap` 或换用更大的兼容 stub |
-| `VERIFY FAIL` | 内部回环验证发现目标程序区不一致 | 不要使用该输出，检查 profile 和布局 |
+| `VERIFY FAIL` | 内部回环验证发现程序区不一致 | 检查 profile、布局和输入；不要使用该输出 |
 
-退出码 `0` 表示命令和默认验证成功；`2` 通常表示输入、profile 或格式校验失败；`130` 表示用户中断。
+### 运行验证建议
 
----
+格式解析成功不等于程序可以在 Windows 上正常运行。建议在隔离虚拟机或沙箱中测试输出文件，并优先验证：
 
-## 19 加壳限制
+1. 加载器是否能映射镜像并解析导入；
+2. 入口点是否落在有效代码区；
+3. TLS、重定位和 CLR 目录是否与目标匹配；
+4. 程序主流程是否在无壳环境下正常执行。
 
-- 新壳仍可能需要从样本提取新的 runtime profile。
-- Native EXE/native DLL 支持跨节布局；托管 DLL 仍必须与 profile 的节布局兼容，且 COR20/BSJB metadata 必须有效。
-- 纯 IL 程序、混合模式程序和新版 native stage 可能需要额外兼容。
-- 随便做着玩的 不确定能用 仅供参考研究
----
+## 项目结构
 
+| 路径 | 说明 |
+| --- | --- |
+| `Nyadecrypt.py` | CrackProof 脱壳器，支持 PE32/PE32+、单文件和目录批处理 |
+| `Nyaencrypt.py` | Profile 驱动的 CrackProof 重打包器，默认 pack 模式，另提供 `extract` 子命令 |
+| `stub_profile.bin` | 内置 native PE32+ EXE runtime profile |
+| `stub_profile_native_dll.bin` | 内置 native PE32+ DLL runtime profile |
+| `stub_profile_native_dll_pe32.bin` | 内置 native PE32 DLL runtime profile |
+| `stub_profile_dotnet_dll.bin` | 内置 .NET DLL runtime profile |
+| `TECHNICAL.md` | 格式、八阶段链、加密原语、PE 修复和 profile 机制的详细说明 |
+| `LICENSE` | GNU Affero General Public License v3.0 |
 
-Copyright (C) 2026 Nyadecrypt contributors.
+## 技术文档
+
+更深入的原理和实现细节见 **[TECHNICAL.md](TECHNICAL.md)**，包括：
+
+- CrackProof 文件布局与 `info[]` 字段语义；
+- Stage 1 至 Stage 8 的定位、解密、校验与数据流；
+- Data1–Data8 变换、AES-256-CBC、LZ 和 LFSR 自定义解密器；
+- `compressedInfo` 文件块、zeroList、overlap 还原；
+- PE 节表、导入表、IAT、重定位、TLS、COR20/BSJB 的修复策略；
+- `TemplateProfile` 的捕获、序列化、自动选择和加壳流程；
+- `CPXSECT` 尾部元数据与目标布局回环（当前实现同布局和跨布局输出都会写入）；
+- 候选评分、失败关闭策略、兼容性边界和扩展方法。
+
+## 局限与边界
+
+- **Profile 驱动，而非 donorless 编译器**：当前实现依赖具体 CrackProof 样本的 runtime layout 和 stub 数据，不能脱离样本为任意 PE 生成完整 native stub。
+- **布局覆盖有限**：已分析的壳版本和节布局可以处理；新的 stage 变体可能需要扩展解析器或提取新 profile。
+- **输出布局不保证逐字节等于原始未保护文件**：脱壳结果面向分析，节表、导入表和文件对齐可能被重排。`CPXSECT` 回环在受支持布局下以恢复目标布局为目标，但不应视为所有样本的普遍保证。
+- **导入表可能被重建或迁移**：PE32 路径可能将导入描述符和名称迁移到 `.kmiat`，以保持加载器兼容；这不改变导入语义，但会改变文件布局。
+- **托管目标有额外约束**：.NET DLL 要求 profile 的 CLR RVA 和节布局与目标兼容；内置 .NET DLL profile 为 PE32+，.NET EXE 没有内置 profile。
+- **Native PE32 EXE 需要显式 profile**：内置 native EXE profile 是 PE32+；自动选择只按 EXE/DLL 和 CLR 目录分类，不会按位数拒绝 PE32 EXE，因此务必显式传入同架构 profile。
+- **调试选项会破坏产物**：`--no-overlap`、`--no-verify`、`--no-imports` 只用于格式定位，不应进入发布流程。
+- **没有运行时兼容性保证**：项目验证的是格式解析和程序区回环，不覆盖所有 Windows 版本、加载器行为、反篡改检查或程序自身完整性校验。
+- **大文件内存开销高**：实现会在内存中保存输入、还原映像和临时表；处理超大样本前应评估内存。
+
+## 安全与合规
+
+- 仅在拥有明确授权的环境中使用本项目。
+- 不要分发受版权保护的样本、脱壳产物或提取出的 profile。
+- profile 使用 `pickle`，加载不可信文件可能导致任意代码执行。
+- 脱壳输出可能仍包含原程序的敏感逻辑或数据，请按授权范围保管和处理。
+- 本项目不提供绕过许可证、激活机制或 DRM 的功能，也不对使用者的行为承担责任。
+- 本项目按现状提供，不附带任何明示或暗示担保。
+
+## 贡献
+
+欢迎提交 Issue 和 Pull Request。报告问题时请尽量提供：
+
+- CrackProof 壳版本、样本类型（EXE/DLL、PE32/PE32+、native/.NET）；
+- 输入文件的节布局和关键头部字段（无需上传完整受版权保护样本）；
+- 完整的脱壳/加壳日志和退出码；
+- 最小可复现步骤，以及期望行为与实际行为。
+
+提交代码前建议：
+
+1. 保持单文件脚本和零第三方依赖的现有结构；
+2. 对新增布局优先增加结构验证和候选评分，而不是堆叠样本专属绝对偏移；
+3. 运行 `python3 -m py_compile Nyadecrypt.py Nyaencrypt.py`；
+4. 对加壳改动执行默认回环验证，确保 `VERIFY OK`；
+5. 在提交说明中清楚描述兼容性影响。
+
+## License
+
+本项目采用 [GNU Affero General Public License v3.0 only](LICENSE) 许可证。
+
+Copyright © 2026 Nyadecrypt contributors.
