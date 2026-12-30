@@ -700,6 +700,12 @@ def _get_lz_table(data, key_off):
 
 
 def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
+    cache_end = min(len(data), key_off + _LZ_TABLE_SPAN) if key_off >= 0 else key_off
+    if cache_end <= key_off or (dest < cache_end and key_off < dest + d_size):
+        # The output overlaps the cached table span (OVERLAP-style layout), or the
+        # table is too short to cache. Live reads during the loop must see the
+        # writes, so use the uncached path.
+        return _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose)
     table = _get_lz_table(data, key_off)
     if table is None:
         return _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose)
@@ -3384,29 +3390,32 @@ def _decrypt_file(in_file, file_data):
 
 def _process_candidate(in_file):
     try:
-        with open(in_file, 'rb') as source:
-            file_data = bytearray(source.read())
-    except OSError as exc:
-        print(f'[FAILED] Cannot read {in_file}: {exc}')
+        try:
+            with open(in_file, 'rb') as source:
+                file_data = bytearray(source.read())
+        except OSError as exc:
+            print(f'[FAILED] Cannot read {in_file}: {exc}')
+            return 'failed'
+
+        state, detail = _inspect_crackproof_pe(file_data)
+        if state == 'plain':
+            print(f'[SKIP] CrackProof protection not detected: {in_file}')
+            return 'plain'
+        if state == 'invalid':
+            print(f'[SKIP] Not a valid PE file: {in_file} ({detail})')
+            return 'invalid'
+
+        global _t0
+        _t0 = _time.perf_counter()
+        try:
+            if _decrypt_file(in_file, file_data):
+                return 'success'
+        except Exception as exc:
+            # A malformed/corrupted candidate must not abort the remaining folder.
+            print(f'[FAILED] {in_file}: {type(exc).__name__}: {exc}')
         return 'failed'
-
-    state, detail = _inspect_crackproof_pe(file_data)
-    if state == 'plain':
-        print(f'[SKIP] CrackProof protection not detected: {in_file}')
-        return 'plain'
-    if state == 'invalid':
-        print(f'[SKIP] Not a valid PE file: {in_file} ({detail})')
-        return 'invalid'
-
-    global _t0
-    _t0 = _time.perf_counter()
-    try:
-        if _decrypt_file(in_file, file_data):
-            return 'success'
-    except Exception as exc:
-        # A malformed/corrupted candidate must not abort the remaining folder.
-        print(f'[FAILED] {in_file}: {type(exc).__name__}: {exc}')
-    return 'failed'
+    finally:
+        _LZ_TABLE_CACHE.clear()
 
 
 def main(argv=None):
