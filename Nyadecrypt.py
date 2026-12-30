@@ -397,63 +397,96 @@ def decrypt_data3(data, data_offset, key, shift):
 
 
 # Pre-build decrypt_data4 transform: ror5(b) ^ key2 -> ror5 -> ^ key1 -> ror5
-# Since keys cycle 0-255, pre-build 256 full-byte LUTs for decrypt_data4 and decrypt_data5
-_d4_lut = None  # [key1][key2][byte] -> result
+# Only pairs with key2 == (key1 + 1) & 0xFF are ever used (the key advances
+# one step per byte), so build the 256 byte-translation tables lazily via
+# bytes.translate instead of eagerly looping over all 65536 * 256 bytes.
+_d4_lut = None  # [key1][key2][byte] -> result (lazily populated)
+_d4_diag = None  # 256 tables for key2 == (key1 + 1) & 0xFF
 _d5_lut = None
+_d5_diag = None
+
+_ID_BYTES = bytes(range(256))
+_XOR_BYTE_TABLES = [bytes(b ^ k for b in range(256)) for k in range(256)]
+_ROR5_BYTES = bytes(_ROR8[5])
+_ROR6_BYTES = bytes(_ROR8[6])
+
+
+def _make_cipher_table(ror_bytes, k1, k2):
+    # b -> ror(ror(ror(b) ^ k2) ^ k1)
+    return (_ID_BYTES.translate(ror_bytes)
+            .translate(_XOR_BYTE_TABLES[k2])
+            .translate(ror_bytes)
+            .translate(_XOR_BYTE_TABLES[k1])
+            .translate(ror_bytes))
+
+
+def _get_d4_table(k1, k2):
+    global _d4_lut
+    if _d4_lut is None:
+        _d4_lut = [[None] * 256 for _ in range(256)]
+    row = _d4_lut[k1]
+    tbl = row[k2]
+    if tbl is None:
+        tbl = _make_cipher_table(_ROR5_BYTES, k1, k2)
+        row[k2] = tbl
+    return tbl
+
+
+def _get_d5_table(k1, k2):
+    global _d5_lut
+    if _d5_lut is None:
+        _d5_lut = [[None] * 256 for _ in range(256)]
+    row = _d5_lut[k1]
+    tbl = row[k2]
+    if tbl is None:
+        tbl = _make_cipher_table(_ROR6_BYTES, k1, k2)
+        row[k2] = tbl
+    return tbl
+
+
+def _get_d4_diag():
+    global _d4_diag
+    if _d4_diag is None:
+        _d4_diag = [_get_d4_table(k, (k + 1) & 0xFF) for k in range(256)]
+    return _d4_diag
+
+
+def _get_d5_diag():
+    global _d5_diag
+    if _d5_diag is None:
+        _d5_diag = [_get_d5_table(k, (k + 1) & 0xFF) for k in range(256)]
+    return _d5_diag
+
 
 def _build_d4_lut():
-    global _d4_lut
-    if _d4_lut is not None:
-        return
-    ror5 = _ROR8[5]
-    _d4_lut = [[None]*256 for _ in range(256)]
+    """Compatibility helper: fully populate the 256x256 Data4 table."""
     for k1 in range(256):
         for k2 in range(256):
-            tbl = bytearray(256)
-            for b in range(256):
-                v = ror5[b] ^ k2
-                v = ror5[v] ^ k1
-                v = ror5[v]
-                tbl[b] = v
-            _d4_lut[k1][k2] = tbl
+            _get_d4_table(k1, k2)
+
 
 def _build_d5_lut():
-    global _d5_lut
-    if _d5_lut is not None:
-        return
-    ror6 = _ROR8[6]
-    _d5_lut = [[None]*256 for _ in range(256)]
+    """Compatibility helper: fully populate the 256x256 Data5 table."""
     for k1 in range(256):
         for k2 in range(256):
-            tbl = bytearray(256)
-            for b in range(256):
-                v = ror6[b] ^ k2
-                v = ror6[v] ^ k1
-                v = ror6[v]
-                tbl[b] = v
-            _d5_lut[k1][k2] = tbl
+            _get_d5_table(k1, k2)
+
 
 def decrypt_data4(data, data_offset):
-    _build_d4_lut()
     va = u32(data, data_offset)
     sz = u32(data, data_offset + 4)
+    tables = _get_d4_diag()
     key1 = ((va >> 8) + va) & 0xFF
-    key2 = (key1 + 1) & 0xFF
     for i in range(sz):
-        tbl = _d4_lut[key1][key2]
-        data[va + i] = tbl[data[va + i]]
+        data[va + i] = tables[key1][data[va + i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
 
 def decrypt_data5(data, va, size):
-    _build_d5_lut()
+    tables = _get_d5_diag()
     key1 = va & 0xFF
-    key2 = (key1 + 1) & 0xFF
     for i in range(size):
-        tbl = _d5_lut[key1][key2]
-        data[va + i] = tbl[data[va + i]]
+        data[va + i] = tables[key1][data[va + i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
 
 def trial_decrypt5_u32(data, va):
     """Decrypt one little-endian u32 with decrypt_data5 without mutating data."""
@@ -471,20 +504,30 @@ def trial_decrypt5_u32(data, va):
     return int.from_bytes(out, 'little')
 
 
-def decrypt_data6(data, data_offset):
-    sz = data[data_offset + 95]
+def _make_lfsr_masks():
+    """Per-byte XOR masks for the Data6 LFSR stream (lfsr starts at 1)."""
+    masks = bytearray(256)
     lfsr = 1
-    for i in range(sz):
-        addr = data_offset + i
-        b = data[addr]
+    for i in range(256):
+        m = 0
         for bit in range(8):
-            fb = lfsr & 1
-            b ^= (fb << bit)
+            m |= (lfsr & 1) << bit
             lfsr <<= 1
             if lfsr & 0x8000:
                 lfsr ^= 0x8003
             lfsr &= 0xFFFF
-        data[addr] = b & 0xFF
+        masks[i] = m
+    return bytes(masks)
+
+
+_LFSR_MASKS = _make_lfsr_masks()
+
+
+def decrypt_data6(data, data_offset):
+    sz = data[data_offset + 95]
+    masks = _LFSR_MASKS
+    for i in range(sz):
+        data[data_offset + i] ^= masks[i]
 
 def decrypt_data7(data, data_offset, key):
     idx = 0
@@ -499,8 +542,8 @@ def decrypt_data7(data, data_offset, key):
         key = (key + 67) & 0xFF
         idx += 1
 
-# ---------- AES (optimized: array.array for direct indexing) ----------
-_cm1 = _cm2 = _cm3 = _cm4 = _sbox = None  # array.array('I')
+# ---------- AES (optimized: plain lists for fast indexing) ----------
+_cm1 = _cm2 = _cm3 = _cm4 = _sbox = _isb = None
 
 _AES_TABLE_FILES = ('aes_colum_mix1', 'aes_colum_mix2', 'aes_colum_mix3',
                     'aes_colum_mix4', 'aes_sbox')
@@ -511,7 +554,7 @@ def gen_aes_tables():
     0x01010101) entirely in code, byte-identical to the aes_* data files. This
     lets the tool run with no external table files (the tables are standard AES
     constants, not sample-specific data)."""
-    global _cm1, _cm2, _cm3, _cm4, _sbox
+    global _cm1, _cm2, _cm3, _cm4, _sbox, _isb
     def _xt(a):
         a <<= 1
         return (a ^ 0x11B) & 0xFF if a & 0x100 else a & 0xFF
@@ -540,91 +583,229 @@ def gen_aes_tables():
     td0 = [((_mul(isb[a], 0x0E) << 24) | (_mul(isb[a], 0x09) << 16)
             | (_mul(isb[a], 0x0D) << 8) | _mul(isb[a], 0x0B)) & 0xFFFFFFFF
            for a in range(256)]
-    _cm1 = array.array('I', td0)
-    _cm2 = array.array('I', [_ror(w, 8) for w in td0])
-    _cm3 = array.array('I', [_ror(w, 16) for w in td0])
-    _cm4 = array.array('I', [_ror(w, 24) for w in td0])
-    _sbox = array.array('I', [(0x01010101 * isb[i]) & 0xFFFFFFFF for i in range(256)])
+    _cm1 = td0
+    _cm2 = [_ror(w, 8) for w in td0]
+    _cm3 = [_ror(w, 16) for w in td0]
+    _cm4 = [_ror(w, 24) for w in td0]
+    _sbox = [(0x01010101 * isb[i]) & 0xFFFFFFFF for i in range(256)]
+    _isb = bytes(isb)
 
 
 def load_aes_tables(base_dir):
     """Load the AES tables from `base_dir`; if the directory or files are not
     available, generate them in code (they are standard AES constants)."""
-    global _cm1, _cm2, _cm3, _cm4, _sbox
+    global _cm1, _cm2, _cm3, _cm4, _sbox, _isb
     if base_dir and all(os.path.exists(os.path.join(base_dir, n)) for n in _AES_TABLE_FILES):
         def _load(name):
-            raw = open(os.path.join(base_dir, name), 'rb').read()
-            return array.array('I', raw)  # native u32 array, direct index
+            with open(os.path.join(base_dir, name), 'rb') as fh:
+                raw = fh.read()
+            return array.array('I', raw).tolist()  # native u32 values, fast indexing
         _cm1 = _load('aes_colum_mix1')
         _cm2 = _load('aes_colum_mix2')
         _cm3 = _load('aes_colum_mix3')
         _cm4 = _load('aes_colum_mix4')
         _sbox = _load('aes_sbox')
+        _isb = bytes(w & 0xFF for w in _sbox)
     else:
         gen_aes_tables()
 
-def aes_round(data, data_off, key_off, rounds):
-    # Read 16-byte block as 4 big-endian u32, XOR with round key 0
-    cm1, cm2, cm3, cm4, sb = _cm1, _cm2, _cm3, _cm4, _sbox
-    s0 = bswap32(_u32.unpack_from(data, data_off)[0])      ^ _u32.unpack_from(data, key_off)[0]
-    s1 = bswap32(_u32.unpack_from(data, data_off + 4)[0])  ^ _u32.unpack_from(data, key_off + 4)[0]
-    s2 = bswap32(_u32.unpack_from(data, data_off + 8)[0])  ^ _u32.unpack_from(data, key_off + 8)[0]
-    s3 = bswap32(_u32.unpack_from(data, data_off + 12)[0]) ^ _u32.unpack_from(data, key_off + 12)[0]
-    for r in range(1, rounds):
-        ki = key_off + r * 16
-        k0 = _u32.unpack_from(data, ki)[0]
-        k1 = _u32.unpack_from(data, ki + 4)[0]
-        k2 = _u32.unpack_from(data, ki + 8)[0]
-        k3 = _u32.unpack_from(data, ki + 12)[0]
+_U32BE4 = struct.Struct('>4I')
+_U32LE4 = struct.Struct('<4I')
+
+
+def _aes_read_round_keys(data, key_off, rounds):
+    raw = struct.unpack_from('<%dI' % (4 * (rounds + 1)), data, key_off)
+    return [raw[i:i + 4] for i in range(0, len(raw), 4)]
+
+
+def _aes_decrypt_words(data, data_off, round_keys, body_keys):
+    cm1, cm2, cm3, cm4, isb = _cm1, _cm2, _cm3, _cm4, _isb
+    s0, s1, s2, s3 = _U32BE4.unpack_from(data, data_off)
+    k0, k1, k2, k3 = round_keys[0]
+    s0 ^= k0; s1 ^= k1; s2 ^= k2; s3 ^= k3
+    for k0, k1, k2, k3 in body_keys:
         t0 = cm2[(s3>>16)&0xFF] ^ cm3[(s2>>8)&0xFF] ^ cm1[(s0>>24)&0xFF] ^ cm4[s1&0xFF] ^ k0
         t1 = cm2[(s0>>16)&0xFF] ^ cm1[(s1>>24)&0xFF] ^ cm3[(s3>>8)&0xFF] ^ cm4[s2&0xFF] ^ k1
         t2 = cm2[(s1>>16)&0xFF] ^ cm3[(s0>>8)&0xFF] ^ cm1[(s2>>24)&0xFF] ^ cm4[s3&0xFF] ^ k2
         t3 = cm3[(s1>>8)&0xFF] ^ cm2[(s2>>16)&0xFF] ^ cm1[(s3>>24)&0xFF] ^ cm4[s0&0xFF] ^ k3
         s0, s1, s2, s3 = t0, t1, t2, t3
-    # Final round (sbox only)
-    fki = key_off + rounds * 16
-    fk0 = _u32.unpack_from(data, fki)[0]
-    fk1 = _u32.unpack_from(data, fki + 4)[0]
-    fk2 = _u32.unpack_from(data, fki + 8)[0]
-    fk3 = _u32.unpack_from(data, fki + 12)[0]
-    f0 = ((sb[(s0>>24)&0xFF]&0xFF000000)|(sb[(s3>>16)&0xFF]&0x00FF0000)|(sb[(s2>>8)&0xFF]&0x0000FF00)|(sb[s1&0xFF]&0x000000FF)) ^ fk0
-    f1 = ((sb[(s1>>24)&0xFF]&0xFF000000)|(sb[(s0>>16)&0xFF]&0x00FF0000)|(sb[(s3>>8)&0xFF]&0x0000FF00)|(sb[s2&0xFF]&0x000000FF)) ^ fk1
-    f2 = ((sb[(s2>>24)&0xFF]&0xFF000000)|(sb[(s1>>16)&0xFF]&0x00FF0000)|(sb[(s0>>8)&0xFF]&0x0000FF00)|(sb[s3&0xFF]&0x000000FF)) ^ fk2
-    f3 = ((sb[(s3>>24)&0xFF]&0xFF000000)|(sb[(s2>>16)&0xFF]&0x00FF0000)|(sb[(s1>>8)&0xFF]&0x0000FF00)|(sb[s0&0xFF]&0x000000FF)) ^ fk3
-    _u32.pack_into(data, data_off,      bswap32(f0))
-    _u32.pack_into(data, data_off + 4,  bswap32(f1))
-    _u32.pack_into(data, data_off + 8,  bswap32(f2))
-    _u32.pack_into(data, data_off + 12, bswap32(f3))
+    fk0, fk1, fk2, fk3 = round_keys[-1]
+    f0 = ((isb[(s0>>24)&0xFF]<<24)|(isb[(s3>>16)&0xFF]<<16)|(isb[(s2>>8)&0xFF]<<8)|isb[s1&0xFF]) ^ fk0
+    f1 = ((isb[(s1>>24)&0xFF]<<24)|(isb[(s0>>16)&0xFF]<<16)|(isb[(s3>>8)&0xFF]<<8)|isb[s2&0xFF]) ^ fk1
+    f2 = ((isb[(s2>>24)&0xFF]<<24)|(isb[(s1>>16)&0xFF]<<16)|(isb[(s0>>8)&0xFF]<<8)|isb[s3&0xFF]) ^ fk2
+    f3 = ((isb[(s3>>24)&0xFF]<<24)|(isb[(s2>>16)&0xFF]<<16)|(isb[(s1>>8)&0xFF]<<8)|isb[s0&0xFF]) ^ fk3
+    return f0, f1, f2, f3
+
+
+def _aes_decrypt_block(data, data_off, round_keys, body_keys):
+    f0, f1, f2, f3 = _aes_decrypt_words(data, data_off, round_keys, body_keys)
+    _U32BE4.pack_into(data, data_off, f0, f1, f2, f3)
+
+
+def aes_round(data, data_off, key_off, rounds):
+    round_keys = _aes_read_round_keys(data, key_off, rounds)
+    _aes_decrypt_block(data, data_off, round_keys, round_keys[1:rounds])
+
 
 def aes_decrypt(data, data_off, size, key_off):
-    prev = bytearray(16)
-    rounds = u16(data, key_off + 2)
-    koff = key_off + 4
+    rounds = _u16.unpack_from(data, key_off + 2)[0]
+    round_keys = _aes_read_round_keys(data, key_off + 4, rounds)
+    body_keys = round_keys[1:rounds]
+    k0, k1, k2, k3 = round_keys[0]
+    fk0, fk1, fk2, fk3 = round_keys[-1]
+    cm1, cm2, cm3, cm4, isb = _cm1, _cm2, _cm3, _cm4, _isb
     nblocks = size >> 4
+    prev0 = prev1 = prev2 = prev3 = 0
+    unpack = _U32BE4.unpack_from
+    pack = _U32BE4.pack_into
     for i in range(nblocks):
-        idx = data_off + i * 16
-        cipher = bytearray(data[idx:idx+16])
-        aes_round(data, idx, koff, rounds)
-        # CBC XOR (16 bytes at a time via int)
-        p = int.from_bytes(data[idx:idx+16], 'little') ^ int.from_bytes(prev, 'little')
-        data[idx:idx+16] = p.to_bytes(16, 'little')
-        prev = cipher
+        idx = data_off + (i << 4)
+        c0, c1, c2, c3 = unpack(data, idx)
+        s0 = c0 ^ k0; s1 = c1 ^ k1; s2 = c2 ^ k2; s3 = c3 ^ k3
+        for r0, r1, r2, r3 in body_keys:
+            t0 = cm2[(s3>>16)&0xFF] ^ cm3[(s2>>8)&0xFF] ^ cm1[(s0>>24)&0xFF] ^ cm4[s1&0xFF] ^ r0
+            t1 = cm2[(s0>>16)&0xFF] ^ cm1[(s1>>24)&0xFF] ^ cm3[(s3>>8)&0xFF] ^ cm4[s2&0xFF] ^ r1
+            t2 = cm2[(s1>>16)&0xFF] ^ cm3[(s0>>8)&0xFF] ^ cm1[(s2>>24)&0xFF] ^ cm4[s3&0xFF] ^ r2
+            t3 = cm3[(s1>>8)&0xFF] ^ cm2[(s2>>16)&0xFF] ^ cm1[(s3>>24)&0xFF] ^ cm4[s0&0xFF] ^ r3
+            s0, s1, s2, s3 = t0, t1, t2, t3
+        f0 = ((isb[(s0>>24)&0xFF]<<24)|(isb[(s3>>16)&0xFF]<<16)|(isb[(s2>>8)&0xFF]<<8)|isb[s1&0xFF]) ^ fk0
+        f1 = ((isb[(s1>>24)&0xFF]<<24)|(isb[(s0>>16)&0xFF]<<16)|(isb[(s3>>8)&0xFF]<<8)|isb[s2&0xFF]) ^ fk1
+        f2 = ((isb[(s2>>24)&0xFF]<<24)|(isb[(s1>>16)&0xFF]<<16)|(isb[(s0>>8)&0xFF]<<8)|isb[s3&0xFF]) ^ fk2
+        f3 = ((isb[(s3>>24)&0xFF]<<24)|(isb[(s2>>16)&0xFF]<<16)|(isb[(s1>>8)&0xFF]<<8)|isb[s0&0xFF]) ^ fk3
+        pack(data, idx, f0 ^ prev0, f1 ^ prev1, f2 ^ prev2, f3 ^ prev3)
+        prev0, prev1, prev2, prev3 = c0, c1, c2, c3
 
 # ---------- LZ Decompression ----------
+_LZ_TABLE_CACHE = {}
+_LZ_TABLE_SPAN = 0x2000
+
+
+def _get_lz_table(data, key_off):
+    """Cache the 3-byte-stride Huffman table as Python lists, validated against
+    the live table bytes so a clobbered/overwritten table is rebuilt."""
+    if key_off < 0 or key_off + 3 * 256 > len(data):
+        return None
+    end = min(len(data), key_off + _LZ_TABLE_SPAN)
+    raw = bytes(data[key_off:end])
+    entry = _LZ_TABLE_CACHE.get(key_off)
+    if entry is not None and entry[0] == raw:
+        return entry[1], entry[2], entry[3]
+    n = len(raw) // 3
+    lo = raw[0::3]
+    hi = raw[1::3]
+    lens = raw[2::3]
+    words = [lo[i] | (hi[i] << 8) for i in range(n)]
+    _LZ_TABLE_CACHE[key_off] = (raw, words, lens, n)
+    return words, lens, n
+
+
 def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
+    table = _get_lz_table(data, key_off)
+    if table is None:
+        return _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose)
+    words, lens, n = table
+    if verbose:
+        print(f'    [Decompress] src=0x{data_off:X} dst=0x{dest:X} key=0x{key_off:X} sSize=0x{s_size:X} dSize=0x{d_size:X}')
+    source = data[data_off:data_off + s_size]
+    if not isinstance(source, bytearray):
+        source = bytearray(source)
+    source.extend(b'\x00\x00\x00')
+    source_len = len(source)
+    unpack32 = _u32.unpack_from
+    unpack16 = _u16.unpack_from
+    shift = 0
+    s_idx = 0
+    tmp = 0; tmp2 = 0
+    FLAG_BIT = 32768; FLAG_MASK = 32767
+
+    while s_idx < s_size and tmp2 < d_size:
+        encoded = unpack32(source, s_idx)[0] >> shift if s_idx + 3 < source_len else 0
+        idx = encoded & 0xFF
+        code_word = words[idx]
+        if code_word & FLAG_BIT:
+            code_word &= FLAG_MASK
+            code_len = lens[idx]
+        else:
+            init_len = lens[idx]
+            bit_mask = 1 << init_len
+            code_len = init_len + 1
+            cur_idx = (code_word & FLAG_MASK) + (1 if (encoded & bit_mask) else 0)
+            if cur_idx < n:
+                cur_code = words[cur_idx]
+            else:
+                cur_code = unpack16(data, key_off + cur_idx * 3)[0]
+            while not (cur_code & FLAG_BIT):
+                bit_mask <<= 1
+                code_len += 1
+                cur_idx = (cur_code & FLAG_MASK) + (1 if (encoded & bit_mask) else 0)
+                if cur_idx < n:
+                    cur_code = words[cur_idx]
+                else:
+                    cur_code = unpack16(data, key_off + cur_idx * 3)[0]
+            code_word = cur_code & FLAG_MASK
+        shift += code_len
+        bytes_consumed = shift >> 3
+        s_idx += bytes_consumed
+        shift &= 7
+
+        op_type = code_word & 0x300
+        op_data = code_word & 0xFF
+
+        if op_type == 0x000:
+            data[dest] = op_data
+            dest += 1; tmp2 += 1
+        elif op_type == 0x100:
+            if tmp >= 256:
+                if verbose: print(f'1.Data Corrupted: tmp={tmp}')
+                return False
+            tmp = (tmp << 8) | op_data
+        elif op_type == 0x200:
+            if tmp == 0: tmp = 1
+            total = tmp * op_data
+            if total + tmp2 > d_size:
+                if verbose: print(f'2.Data Corrupted')
+                return False
+            if op_data == 1:
+                data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
+            elif op_data == 2:
+                data[dest:dest + total] = data[dest - 2:dest] * tmp
+            elif op_data == 4:
+                data[dest:dest + total] = data[dest - 4:dest] * tmp
+            dest += total; tmp2 += total; tmp = 0
+        elif op_type == 0x300:
+            copy_len = op_data
+            if tmp2 + copy_len > d_size or tmp + copy_len > tmp2:
+                if verbose: print(f'3.Data Corrupted')
+                return False
+            src_start = dest - copy_len - tmp
+            data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
+            dest += copy_len; tmp2 += copy_len; tmp = 0
+
+    if tmp2 != d_size:
+        if verbose: print(f'    Decompress FAILED: wrote 0x{tmp2:X} of 0x{d_size:X}')
+        return False
+    else:
+        return True
+
+
+def _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose=False):
     if verbose:
         print(f'    [Decompress] src=0x{data_off:X} dst=0x{dest:X} key=0x{key_off:X} sSize=0x{s_size:X} dSize=0x{d_size:X}')
     shift = 0
-    source = bytearray(s_size + 3)
-    source[:s_size] = data[data_off:data_off + s_size]
-    s_idx = 0; count = 0; tmp = 0; tmp2 = 0
+    source = data[data_off:data_off + s_size]
+    if not isinstance(source, bytearray):
+        source = bytearray(source)
+    source.extend(b'\x00\x00\x00')
+    s_idx = 0; tmp = 0; tmp2 = 0
     FLAG_BIT = 32768; FLAG_MASK = 32767
-    debug_ops = 0
+    unpack32 = _u32.unpack_from
+    unpack16 = _u16.unpack_from
+    source_len = len(source)
 
-    while count < s_size and tmp2 < d_size:
-        encoded = u32(source, s_idx) >> shift if s_idx + 3 < len(source) else 0
+    while s_idx < s_size and tmp2 < d_size:
+        encoded = unpack32(source, s_idx)[0] >> shift if s_idx + 3 < source_len else 0
         lookup = key_off + (encoded & 0xFF) * 3
-        code_word = u16(data, lookup)
+        code_word = unpack16(data, lookup)[0]
         if code_word & FLAG_BIT:
             code_word &= FLAG_MASK
             code_len = data[lookup + 2]
@@ -633,33 +814,30 @@ def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
             bit_mask = 1 << init_len
             code_len = init_len + 1
             cur_idx = (code_word & FLAG_MASK) + (1 if (encoded & bit_mask) else 0)
-            cur_code = u16(data, key_off + cur_idx * 3)
+            cur_code = unpack16(data, key_off + cur_idx * 3)[0]
             while not (cur_code & FLAG_BIT):
                 bit_mask <<= 1
                 code_len += 1
                 cur_idx = (cur_code & FLAG_MASK) + (1 if (encoded & bit_mask) else 0)
-                cur_code = u16(data, key_off + cur_idx * 3)
+                cur_code = unpack16(data, key_off + cur_idx * 3)[0]
             code_word = cur_code & FLAG_MASK
 
         shift += code_len
-        bytes_consumed = shift // 8
+        bytes_consumed = shift >> 3
         s_idx += bytes_consumed
-        count += bytes_consumed
-        shift %= 8
+        shift &= 7
 
         op_type = code_word & 0x300
         op_data = code_word & 0xFF
 
-        debug_ops += 1
-
         if op_type == 0x000:
-            data[dest] = op_data & 0xFF
+            data[dest] = op_data
             dest += 1; tmp2 += 1
         elif op_type == 0x100:
             if tmp >= 256:
                 if verbose: print(f'1.Data Corrupted: tmp={tmp}')
                 return False
-            tmp = (tmp << 8 | op_data) if tmp != 0 else op_data
+            tmp = (tmp << 8) | op_data
         elif op_type == 0x200:
             if tmp == 0: tmp = 1
             total = tmp * op_data
@@ -667,21 +845,19 @@ def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
                 if verbose: print(f'2.Data Corrupted')
                 return False
             if op_data == 1:
-                for ii in range(tmp): data[dest+ii] = data[dest-1]
+                data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
             elif op_data == 2:
-                pat = u16(data, dest-2)
-                for ii in range(tmp): w16(data, dest+ii*2, pat)
+                data[dest:dest + total] = data[dest - 2:dest] * tmp
             elif op_data == 4:
-                pat = u32(data, dest-4)
-                for ii in range(tmp): w32(data, dest+ii*4, pat)
+                data[dest:dest + total] = data[dest - 4:dest] * tmp
             dest += total; tmp2 += total; tmp = 0
         elif op_type == 0x300:
             copy_len = op_data
             if tmp2 + copy_len > d_size or tmp + copy_len > tmp2:
                 if verbose: print(f'3.Data Corrupted')
                 return False
-            for ii in range(copy_len):
-                data[dest+ii] = data[dest+ii-(tmp+copy_len)]
+            src_start = dest - copy_len - tmp
+            data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
             dest += copy_len; tmp2 += copy_len; tmp = 0
 
     if tmp2 != d_size:
@@ -765,33 +941,32 @@ def advance_key(key, iterations):
     return key
 
 # ---------- Find LFSR block in a region ----------
+_VALID_LFSR_OPCODES = frozenset((0x04, 0x2C, 0x34, 0x90, 0xC0, 0xC3, 0xFE))
+
+
 def find_lfsr_block(data, base, size, start_off=0, scan_backward=False):
-    valid_opcodes = {0x04, 0x2C, 0x34, 0x90, 0xC0, 0xC3, 0xFE}
+    valid_opcodes = _VALID_LFSR_OPCODES
+    masks = _LFSR_MASKS
+    xor = int.__xor__
     scan_range = range(start_off, size - 95) if not scan_backward else range(size - 96, start_off - 1, -1)
     for scan_off in scan_range:
         abs_off = base + scan_off
         sz = data[abs_off + 95]
         if sz < 10 or sz > 95:
             continue
-        lfsr = 1
-        decoded = bytearray(sz)
-        for bi in range(sz):
-            b = data[abs_off + bi]
-            for bit in range(8):
-                b ^= ((lfsr & 1) << bit)
-                lfsr <<= 1
-                if lfsr & 0x8000: lfsr ^= 0x8003
-                lfsr &= 0xFFFF
-            decoded[bi] = b
-        if decoded[0] in valid_opcodes and 0xC3 in decoded:
+        if (data[abs_off] ^ masks[0]) not in valid_opcodes:
+            continue
+        decoded = bytes(map(xor, data[abs_off:abs_off + sz], masks))
+        if 0xC3 in decoded:
             # Extra validation: check ALL opcodes in the decoded sequence are valid
             pos = 0
             valid = True
             while pos < sz:
-                if decoded[pos] not in valid_opcodes:
+                op = decoded[pos]
+                if op not in valid_opcodes:
                     valid = False
                     break
-                op = decoded[pos]; pos += 1
+                pos += 1
                 if op == 0xC3:  # RET
                     break
                 elif op == 0x90:  # NOP
