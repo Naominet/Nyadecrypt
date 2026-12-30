@@ -325,36 +325,48 @@ def encrypt_data3_dwords(buf, off, key, dword_count, shift):
 
 # ---------------------------------------------------------------- Data4
 _d4_inv = None
+_d4_inv_diag = None
+
+
+def _get_d4_inv_table(k1, k2):
+    global _d4_inv
+    if _d4_inv is None:
+        _d4_inv = [[None] * 256 for _ in range(256)]
+    row = _d4_inv[k1]
+    inv = row[k2]
+    if inv is None:
+        fwd = d._get_d4_table(k1, k2)
+        tbl = bytearray(256)
+        for enc, dec in enumerate(fwd):
+            tbl[dec] = enc
+        inv = bytes(tbl)
+        row[k2] = inv
+    return inv
+
+
+def _get_d4_inv_diag():
+    global _d4_inv_diag
+    if _d4_inv_diag is None:
+        _d4_inv_diag = [_get_d4_inv_table(k, (k + 1) & 0xFF) for k in range(256)]
+    return _d4_inv_diag
 
 
 def _build_d4_inv():
-    global _d4_inv
-    if _d4_inv is not None:
-        return
-    d._build_d4_lut()
-    _d4_inv = [[None] * 256 for _ in range(256)]
+    """Compatibility helper: fully populate the 256x256 inverse Data4 table."""
     for k1 in range(256):
         for k2 in range(256):
-            fwd = d._d4_lut[k1][k2]
-            inv = bytearray(256)
-            for enc, dec in enumerate(fwd):
-                inv[dec] = enc
-            _d4_inv[k1][k2] = inv
-
+            _get_d4_inv_table(k1, k2)
 
 def encrypt_data4(buf, data_offset):
     """In-place inverse of decrypt_data4 over an 8-byte record (size read like
     the decryptor: va=u32(off), sz=u32(off+4)). Mirrors the key schedule."""
-    _build_d4_inv()
     va = u32(buf, data_offset)
     sz = u32(buf, data_offset + 4)
+    tables = _get_d4_inv_diag()
     key1 = ((va >> 8) + va) & 0xFF
-    key2 = (key1 + 1) & 0xFF
     for i in range(sz):
-        buf[va + i] = _d4_inv[key1][key2][buf[va + i]]
+        buf[va + i] = tables[key1][buf[va + i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
-
 
 def encrypt_data4_at(buf, abs_off, length, region_va):
     """Inverse of decrypt_data4 applied to a SUB-RANGE [abs_off:abs_off+length]
@@ -363,45 +375,56 @@ def encrypt_data4_at(buf, abs_off, length, region_va):
     key1=((region_va>>8)+region_va)&0xff at region_va; this re-encrypts a slice
     in the middle by fast-forwarding the key to the slice's offset. No inter-byte
     chaining, so only the touched bytes change."""
-    _build_d4_inv()
     start = ((region_va >> 8) + region_va) & 0xFF
     off = abs_off - region_va
     key1 = (start + off) & 0xFF
-    key2 = (key1 + 1) & 0xFF
+    tables = _get_d4_inv_diag()
     for i in range(length):
-        buf[abs_off + i] = _d4_inv[key1][key2][buf[abs_off + i]]
+        buf[abs_off + i] = tables[key1][buf[abs_off + i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
 
 
 # ---------------------------------------------------------------- Data5
 _d5_inv = None
+_d5_inv_diag = None
+
+
+def _get_d5_inv_table(k1, k2):
+    global _d5_inv
+    if _d5_inv is None:
+        _d5_inv = [[None] * 256 for _ in range(256)]
+    row = _d5_inv[k1]
+    inv = row[k2]
+    if inv is None:
+        fwd = d._get_d5_table(k1, k2)
+        tbl = bytearray(256)
+        for enc, dec in enumerate(fwd):
+            tbl[dec] = enc
+        inv = bytes(tbl)
+        row[k2] = inv
+    return inv
+
+
+def _get_d5_inv_diag():
+    global _d5_inv_diag
+    if _d5_inv_diag is None:
+        _d5_inv_diag = [_get_d5_inv_table(k, (k + 1) & 0xFF) for k in range(256)]
+    return _d5_inv_diag
 
 
 def _build_d5_inv():
-    global _d5_inv
-    if _d5_inv is not None:
-        return
-    d._build_d5_lut()
-    _d5_inv = [[None] * 256 for _ in range(256)]
+    """Compatibility helper: fully populate the 256x256 inverse Data5 table."""
     for k1 in range(256):
         for k2 in range(256):
-            fwd = d._d5_lut[k1][k2]
-            inv = bytearray(256)
-            for enc, dec in enumerate(fwd):
-                inv[dec] = enc
-            _d5_inv[k1][k2] = inv
-
+            _get_d5_inv_table(k1, k2)
 
 def encrypt_data5(buf, va, size):
     """In-place inverse of decrypt_data5. key1=va&0xff, key2=key1+1."""
-    _build_d5_inv()
+    tables = _get_d5_inv_diag()
     key1 = va & 0xFF
-    key2 = (key1 + 1) & 0xFF
     for i in range(size):
-        buf[va + i] = _d5_inv[key1][key2][buf[va + i]]
+        buf[va + i] = tables[key1][buf[va + i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
 
 
 def encrypt_data5_record(record_bytes, va):
@@ -409,13 +432,11 @@ def encrypt_data5_record(record_bytes, va):
     address `va`. Returns encrypted bytes. Pure helper for table building."""
     buf = bytearray(record_bytes)
     # Use a temporary buffer indexed from 0 but with the key schedule of `va`.
-    _build_d5_inv()
+    tables = _get_d5_inv_diag()
     key1 = va & 0xFF
-    key2 = (key1 + 1) & 0xFF
     for i in range(len(buf)):
-        buf[i] = _d5_inv[key1][key2][buf[i]]
+        buf[i] = tables[key1][buf[i]]
         key1 = (key1 + 1) & 0xFF
-        key2 = (key2 + 1) & 0xFF
     return bytes(buf)
 
 
