@@ -722,6 +722,7 @@ def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
     shift = 0
     s_idx = 0
     tmp = 0; tmp2 = 0
+    data_len = len(data)
     FLAG_BIT = 32768; FLAG_MASK = 32767
 
     while s_idx < s_size and tmp2 < d_size:
@@ -772,11 +773,22 @@ def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
                 if verbose: print(f'2.Data Corrupted')
                 return False
             if op_data == 1:
-                data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
+                if dest >= 0 and dest + tmp <= data_len:
+                    data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
+                else:
+                    for ii in range(tmp): data[dest + ii] = data[dest - 1]
             elif op_data == 2:
-                data[dest:dest + total] = data[dest - 2:dest] * tmp
+                if dest >= 2 and dest + total <= data_len:
+                    data[dest:dest + total] = data[dest - 2:dest] * tmp
+                else:
+                    pat = u16(data, dest - 2)
+                    for ii in range(tmp): w16(data, dest + ii * 2, pat)
             elif op_data == 4:
-                data[dest:dest + total] = data[dest - 4:dest] * tmp
+                if dest >= 4 and dest + total <= data_len:
+                    data[dest:dest + total] = data[dest - 4:dest] * tmp
+                else:
+                    pat = u32(data, dest - 4)
+                    for ii in range(tmp): w32(data, dest + ii * 4, pat)
             dest += total; tmp2 += total; tmp = 0
         elif op_type == 0x300:
             copy_len = op_data
@@ -784,7 +796,13 @@ def decompress(data, data_off, dest, key_off, s_size, d_size, verbose=False):
                 if verbose: print(f'3.Data Corrupted')
                 return False
             src_start = dest - copy_len - tmp
-            data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
+            if copy_len == 0:
+                pass
+            elif src_start >= 0 and dest >= 0 and dest + copy_len <= data_len:
+                data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
+            else:
+                for ii in range(copy_len):
+                    data[dest + ii] = data[dest + ii - (tmp + copy_len)]
             dest += copy_len; tmp2 += copy_len; tmp = 0
 
     if tmp2 != d_size:
@@ -803,6 +821,7 @@ def _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose=
         source = bytearray(source)
     source.extend(b'\x00\x00\x00')
     s_idx = 0; tmp = 0; tmp2 = 0
+    data_len = len(data)
     FLAG_BIT = 32768; FLAG_MASK = 32767
     unpack32 = _u32.unpack_from
     unpack16 = _u16.unpack_from
@@ -851,11 +870,22 @@ def _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose=
                 if verbose: print(f'2.Data Corrupted')
                 return False
             if op_data == 1:
-                data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
+                if dest >= 0 and dest + tmp <= data_len:
+                    data[dest:dest + tmp] = bytes((data[dest - 1],)) * tmp
+                else:
+                    for ii in range(tmp): data[dest + ii] = data[dest - 1]
             elif op_data == 2:
-                data[dest:dest + total] = data[dest - 2:dest] * tmp
+                if dest >= 2 and dest + total <= data_len:
+                    data[dest:dest + total] = data[dest - 2:dest] * tmp
+                else:
+                    pat = u16(data, dest - 2)
+                    for ii in range(tmp): w16(data, dest + ii * 2, pat)
             elif op_data == 4:
-                data[dest:dest + total] = data[dest - 4:dest] * tmp
+                if dest >= 4 and dest + total <= data_len:
+                    data[dest:dest + total] = data[dest - 4:dest] * tmp
+                else:
+                    pat = u32(data, dest - 4)
+                    for ii in range(tmp): w32(data, dest + ii * 4, pat)
             dest += total; tmp2 += total; tmp = 0
         elif op_type == 0x300:
             copy_len = op_data
@@ -863,7 +893,13 @@ def _decompress_uncached(data, data_off, dest, key_off, s_size, d_size, verbose=
                 if verbose: print(f'3.Data Corrupted')
                 return False
             src_start = dest - copy_len - tmp
-            data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
+            if copy_len == 0:
+                pass
+            elif src_start >= 0 and dest >= 0 and dest + copy_len <= data_len:
+                data[dest:dest + copy_len] = data[src_start:src_start + copy_len]
+            else:
+                for ii in range(copy_len):
+                    data[dest + ii] = data[dest + ii - (tmp + copy_len)]
             dest += copy_len; tmp2 += copy_len; tmp = 0
 
     if tmp2 != d_size:
